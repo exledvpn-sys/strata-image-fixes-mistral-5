@@ -1,0 +1,82 @@
+diff --git a/terminal/serve/nemochonk_dialect.py b/terminal/serve/nemochonk_dialect.py
+index f90dc8920e99342b9784019d335850b372445517..368712169e80faa4dece8e5b547c0d66a84b7647 100644
+--- a/terminal/serve/nemochonk_dialect.py
++++ b/terminal/serve/nemochonk_dialect.py
+@@ -596,8 +596,29 @@ def canonicalize_calls(messages):
+     return out if changed else messages
+ 
+ 
++def _picture_turn(message):
++    """Render non-user images without serializing their data URLs into the prompt.
++
++    The pinned template handles user pictures itself. Its tool branch JSON-encodes
++    lists and its assistant/system branches ignore images. Only transform the
++    render copy, after literal escaping. images_of() still needs the original
++    sources in exactly the same order, including repeats and earlier turns.
++    """
++    if not isinstance(message, dict) or message.get("role") not in ("tool", "assistant", "system"):
++        return message
++    content = message.get("content")
++    if not isinstance(content, list) or not any(isinstance(p, dict) and p.get("type") == "image" for p in content):
++        return message
++    parts = [{"type": "text", "text": "[IMG]"} if p.get("type") == "image" else p for p in _parts_of(content)]
++    if message["role"] == "tool":
++        return {**message, "content": "".join(str(p.get("text") or "") for p in parts if p.get("type") in _TEXT_TYPES)}
++    return {**message, "content": parts}
++
++
+ def prepare_messages(messages):
+-    """What the pinned template is given: consecutive turns merged (merge_turns), call arguments in mistral_common's form (canonicalize_calls)."""
++    """Prepare picture markers before merging turns and normalizing call arguments."""
++    if isinstance(messages, list):
++        messages = [_picture_turn(m) for m in messages]
+     return canonicalize_calls(merge_turns(messages))
+ 
+ 
+diff --git a/terminal/serve/nemochonk_kind.py b/terminal/serve/nemochonk_kind.py
+index 5f5239504ec32828425f0ab3b373c350bec93a5b..3409cc16403918680549900962a8dc064daa6df2 100644
+--- a/terminal/serve/nemochonk_kind.py
++++ b/terminal/serve/nemochonk_kind.py
+@@ -434,3 +434,29 @@ def stats_view(info: dict | None, last: dict | None, stat: dict | None, totals:
+             "spec_accept": stat.get("spec_accept"), "tokens_per_verify": stat.get("tok_per_verify"),
+         },
+     }
++
++
++def ncx_image_prompt(ids, files):
++    """Expand each template marker to the Pixtral grid consumed by ncx_serve.inc."""
++    from PIL import Image
++    from math import floor
++    marker = nemochonk_family.IMG_ID
++    if ids.count(marker) != len(files):
++        raise ValueError("Mismatch between the image markers and supplied pictures")
++    images = iter(files)
++    result = []
++    for token in ids:
++        if token != marker:
++            result.append(token)
++            continue
++        try:
++            with Image.open(next(images)) as img:
++                w, h = img.size
++        except (OSError, Image.DecompressionBombError) as exc:
++            raise ValueError("Could not read the picture dimensions") from exc
++        # Mirror ncx_load_image_rgb (C++ round, then ceil to 14 px patches merged 2 by 2).
++        scale = max(h / 1540, w / 1540, 1.0)
++        cols, rows = (max(1, (floor(n / scale + 0.5) + 27) // 28) for n in (w, h))
++        result.extend(([marker] * cols + [nemochonk_family.IMG_BREAK_ID]) * rows)
++        result[-1] = nemochonk_family.IMG_END_ID
++    return result
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index 5c95a72fcf71c48222663f36fd0b61254e0a03cf..915fea375cb9ae5825254a6fd9e0f8f637124887 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -6246,6 +6246,8 @@ class Service:
+                           f"this request may stay silent for up to {allow:.0f} s", flush=True)
+             else:
+                 self.embeddings.hy4 = written
++                if getattr(self, "nemochonk", False):
++                    ids = nemochonk_kind.ncx_image_prompt(ids, written)
+             images = []
+         if images:
+             if self.offline and any(src.startswith(("http://", "https://")) for src in images):

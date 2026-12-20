@@ -1,0 +1,238 @@
+diff --git a/engine/src/nemochonk/CMakeLists.txt b/engine/src/nemochonk/CMakeLists.txt
+index 89bc5f83bfc036287dc184c5c45ac1452be4b37e..ca81d6771ef1ab5faacc231eb0d58cebb5ab592e 100644
+--- a/engine/src/nemochonk/CMakeLists.txt
++++ b/engine/src/nemochonk/CMakeLists.txt
+@@ -278,7 +278,8 @@ if(_nc_is_x86)
+ elseif(NOT MSVC)
+   target_compile_options(ncx_cpuexp PRIVATE -O3)
+ endif()
+-target_link_libraries(ncx PRIVATE ncx_cpuexp)
++find_package(OpenSSL REQUIRED COMPONENTS Crypto)
++target_link_libraries(ncx PRIVATE ncx_cpuexp OpenSSL::Crypto)
+ 
+ add_executable(ncx_cpu_expert_test ncx/ncx_cpu_expert_test.cpp ncx/ncx_kernels.cu ncx/ncx_pack.cpp)
+ target_include_directories(ncx_cpu_expert_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${CMAKE_CURRENT_SOURCE_DIR})
+diff --git a/engine/src/nemochonk/ncx/ncx_image_cache.hpp b/engine/src/nemochonk/ncx/ncx_image_cache.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..886f382c6a1b18c91f0bd3a593b9d92346b4c504
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_image_cache.hpp
+@@ -0,0 +1,82 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <limits>
++#include <list>
++#include <openssl/sha.h>
++#include <string>
++#include <vector>
++
++// Local to one model process and its single inference thread. Hash exactly what
++// the vision encoder sees, including the grid geometry. No picture paths or
++// source images are retained. Identity numbers are never recycled on eviction.
++class NcxImageCache {
++    struct Entry {
++        std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
++        int height = 0, width = 0, id = 0;
++        std::vector<uint16_t> rows;
++    };
++    std::list<Entry> entries;
++    size_t bytes = 0;
++    const size_t limit;
++    int next = 0;
++public:
++    explicit NcxImageCache(size_t cap = size_t(512) << 20) : limit(cap) {}
++    size_t resident_bytes() const { return bytes; }
++
++    // Negative values are reserved for comparisons of checkpoint keys only.
++    // Actual model input always contains the original, non-negative token IDs.
++    template<class Encode>
++    bool append(const std::vector<float>& pixels, int h, int w, int hidden,
++                const std::vector<int>& ids, std::vector<int>& key, size_t& cursor,
++                std::vector<uint16_t>& output, Encode encode, std::string& err, int& hits) {
++        Entry fresh;
++        fresh.height = h;
++        fresh.width = w;
++        if (h <= 0 || w <= 0 || hidden <= 0 || pixels.size() != size_t(h) * w * 3 ||
++            !SHA256(reinterpret_cast<const unsigned char*>(pixels.data()),
++                    pixels.size() * sizeof(float), fresh.digest.data())) {
++            err = "invalid_vision_input";
++            return false;
++        }
++        auto it = std::find_if(entries.begin(), entries.end(), [&](const Entry& x) {
++            return x.height == h && x.width == w && x.digest == fresh.digest;
++        });
++        const Entry* data = nullptr;
++        if (it != entries.end()) {
++            ++hits;
++            entries.splice(entries.begin(), entries, it);
++            data = &entries.front();
++        } else {
++            int gh = 0, gw = 0;
++            if (!encode(fresh.rows, gh, gw, err)) return false;
++            if (gh <= 0 || gw <= 0 || fresh.rows.size() != size_t(gh) * gw * hidden ||
++                next == std::numeric_limits<int>::min()) {
++                err = "invalid_vision_output";
++                return false;
++            }
++            fresh.id = --next;
++            const size_t size = fresh.rows.capacity() * sizeof(uint16_t);
++            if (size <= limit && limit) {
++                while (!entries.empty() && (bytes + size > limit || entries.size() >= 256)) {
++                    bytes -= entries.back().rows.capacity() * sizeof(uint16_t);
++                    entries.pop_back();
++                }
++                bytes += size;
++                entries.push_front(std::move(fresh));
++                data = &entries.front();
++            } else {
++                data = &fresh;
++            }
++        }
++        for (size_t i = 0; i < data->rows.size() / hidden; ++i) {
++            while (cursor < ids.size() && ids[cursor] != 10) ++cursor;
++            if (cursor == ids.size()) { err = "not_enough_image_markers"; return false; }
++            key[cursor++] = data->id;
++        }
++        output.insert(output.end(), data->rows.begin(), data->rows.end());
++        return true;
++    }
++};
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index 709603441408741d4f0443f136bff2e5dae4ef0d..2d4b3b62daf4018c8619f3e9f323c9b12ea2a9e0 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -29,6 +29,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
++#include "ncx_image_cache.hpp"
+ #include <deque>
+ #include <iostream>
+ #include <mutex>
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index acc5522354409319b236e590dc39e4f35d233bd6..3d08f07a740cfb4be955101efbe64cecfee248a2 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -153,9 +153,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             if (ncx_lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + (long)i); else ++i;
+         }
+     };
+-    bool cur_img = false;  // the running request carries images: no checkpoints (token ids do not describe its KV)
++    NcxImageCache pictures(prefix_cache ? size_t(512) << 20 : 0);
+     auto add_ckpt = [&]() {
+-        if (!prefix_cache || cur_img || e.pos < 16 || live.size() < (size_t)e.pos) return;
++        if (!prefix_cache || max_ckpts <= 0 || e.pos < 16 || live.size() < (size_t)e.pos) return;
+         for (auto& c : cks) if (c.toks.size() == (size_t)e.pos && ncx_lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
+         if ((int)cks.size() >= max_ckpts) {
+             size_t v = 0;
+@@ -234,43 +234,49 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         int reused = 0;
+         const NcxCkpt* best = nullptr;
+         const bool has_img = !image_paths.empty();
+-        cur_img = has_img;
++        // Native IDs are used for forward(). Only prefix comparisons use the
++        // content-aware keys, so an identical grid from a different image misses.
++        std::vector<int> image_keys;
+         e.img_active = false;
++        e.img_count = e.img_next = 0;
+         if (has_img) {
+-            // vision: every image -> merged-grid embeddings, concatenated in the order of the [IMG] (id 10) placeholders of the prompt
+             if (!vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
+-            std::vector<uint16_t> all;
+-            size_t total = 0;
++            image_keys = ids;
++            const double img_start = now_s();
++            size_t cursor = 0;
++            int hits = 0;
+             bool bad = false;
+-            for (auto& pth : image_paths) {
++            std::vector<uint16_t> all;
++            for (const auto& pth : image_paths) {
+                 std::vector<float> chw;
+-                int ih = 0, iw = 0, gh = 0, gw = 0;
+-                std::string verr;
+-                std::vector<uint16_t> emb;
+-                if (!ncx_load_image_rgb(pth, 0, 0, chw, &ih, &iw) || !vis->encode(chw.data(), ih, iw, emb, gh, gw, verr)) {
+-                    std::printf("ERR image_failed %s\n", verr.c_str());
++                int ih = 0, iw = 0;
++                std::string error;
++                auto encode = [&](std::vector<uint16_t>& rows, int& gh, int& gw, std::string& err) {
++                    return vis->encode(chw.data(), ih, iw, rows, gh, gw, err);
++                };
++                if (!ncx_load_image_rgb(pth, 0, 0, chw, &ih, &iw) ||
++                    !pictures.append(chw, ih, iw, H, ids, image_keys, cursor, all, encode, error, hits)) {
++                    std::printf("ERR image_failed %s\n", error.c_str());
+                     bad = true;
+                     break;
+                 }
+-                total += (size_t)gh * (size_t)gw;
+-                all.insert(all.end(), emb.begin(), emb.end());
+             }
+             if (bad) { std::fflush(stdout); continue; }
+-            size_t n10 = 0;
+-            for (int t : ids) n10 += (t == 10);
++            const size_t n10 = std::count(ids.begin(), ids.end(), 10);
++            const size_t total = all.size() / H;
+             if (n10 != total) { std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total); std::fflush(stdout); continue; }
+             e.img_emb.swap(all);
+             e.img_count = total;
+-            e.img_next = 0;
+             e.img_active = true;
+-            cks.clear();   // the KV of an image prompt is not described by token ids alone
+-            live.clear();
++            std::fprintf(stderr, "[ncx] vision cache %d/%zu hits, %.3fs, %.1f MiB resident\n",
++                         hits, image_paths.size(), now_s() - img_start, pictures.resident_bytes()/1048576.0);
+         }
+-        if (prefix_cache && !has_img) {
++        const auto& cache_ids = has_img ? image_keys : ids;
++        if (prefix_cache) {
+             for (auto& c : cks) {
+                 const size_t pc = c.toks.size();
+                 if (pc >= ids.size()) continue;
+-                if (ncx_lcp(c.toks, ids, pc) < pc) continue;
++                if (ncx_lcp(c.toks, cache_ids, pc) < pc) continue;
+                 if (!best || pc > best->toks.size()) best = &c;
+             }
+         }
+@@ -292,7 +298,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             live.clear();
+             cks.clear();
+         }
+-        live.insert(live.end(), ids.begin() + reused, ids.end());
++        live.insert(live.end(), cache_ids.begin() + reused, cache_ids.end());
++        // A checkpoint may land partway through the image grid. Skip exactly
++        // the patch rows already present in the restored KV, including repeats.
++        if (has_img && reused) e.img_next = std::count(ids.begin(), ids.begin() + reused, 10);
+         // ---- prefill ----
+         const int n = (int)ids.size();
+         int o = reused;
+@@ -303,6 +312,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             int T = std::min(ppc, n - o);
+             const int to4k = 4096 - (o % 4096);
+             if (to4k < T) T = to4k;
++            // Leave a replay checkpoint for identical requests, which must
++            // forward at least one fresh token to produce logits.
++            if (has_img && prefix_cache && T > 1 && o + T == n) --T;
+             if (ppc > tmax && T <= 8 && o + T < n) T = std::min(n - o, 9);  // never a decode-sized chunk in the middle of a borrowed prefill (it would end the borrow)
+             e.forward(ids.data() + o, T);
+             if (mtp_live) {
+@@ -314,7 +326,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             }
+             o += T;
+             if (o == n) e.logits(T - 1, 1);
+-            if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
++            if (o < n && (o % 4096 == 0 || (has_img && o == n - 1))) { std::vector<int> save(live); live.resize((size_t)o); add_ckpt(); live = std::move(save); }
+             const double nw = now_s();
+             if (nw - last_pp > 0.25 || o == n) {
+                 std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
+@@ -323,6 +335,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+             }
+             if (stop_req()) { stopped = true; break; }
+         }
++        e.img_active = false;
+         const double pp_ms = (now_s() - t0) * 1000.0;
+         if (stopped) {
+             live.resize((size_t)o);
